@@ -54,11 +54,9 @@ pub struct Cpu {
 
     /// CPU Memory Map
     /// * Zero Page $0000 - $00FF
-    /// * Stack     $0100 - $01FF
+    /// * Stack     $0100 - $01FF (with wrapping)
     /// * RAM       $0200 - $07FF (2 KiB)
     memory: [u8; Kilobytes!(64)],
-    // The stack address space is hardwired to memory page $01, 
-    // i.e. the address range $0100–$01FF (256–511). If
 }
 
 // Init: SP = 0xFF
@@ -67,6 +65,9 @@ pub struct Cpu {
 
 // Interrupts
 // The NES has three different types of interrupt, NMI, IRQ and reset.
+
+
+
 
 impl Cpu {
     pub fn new() -> Self {
@@ -97,9 +98,9 @@ impl Cpu {
     }
 
     fn _load_rom_from_path(&mut self, path: &str) {
-        let mut file = File::open(path).expect("Erro when open ROM");
+        let mut file = File::open(path).expect("Error when open ROM");
         file.read(&mut self.memory[0x0200..0x07FF])
-            .expect("Erro when read");
+            .expect("Error when read");
         self.pc = 0x200;
     }
 }
@@ -107,7 +108,7 @@ impl Cpu {
 enum AddrMode {
     /// Convention:
     /// * $(0x12) -> Address Location 0x12
-    /// * #(0x12) -> Literal 0x12: u8
+    /// * #(0x12) -> Literal u8 0x12
     /// * &(0x12) -> Dereference, value located at $(0x12)
     ///
     /*
@@ -115,45 +116,151 @@ enum AddrMode {
     $0000-$07FF are mirrored three times at $0800-$1FFF. This means that, for example, any
     data written to $0000 will also be written to $0800, $1000 and $1800.
      */
-    ZeroPage(u8),       // $(0xaa) -> $(0x00aa)
+    ZeroPage,       // $(0xaa) -> $(0x00aa)
     // Indexed Zero Index
-    ZeroPageX(u8),      // $(0xaa), X -> $(0x00aa + X)
-    ZeroPageY(u8),      // $(0xaa), Y -> $(0x00aa + Y) This mode can only be used with LDX (Load X Register) and STX (Store X Register)
-    Absolute(u16),      // (0xaa), (0xbb) -> (0xbbaa)
+    ZeroPageX,      // $(0xaa), X -> $(0x00aa + X)
+    ZeroPageY,      // $(0xaa), Y -> $(0x00aa + Y) This mode can only be used with LDX (Load X Register) and STX (Store X Register)
+    Absolute,      // (0xaa), (0xbb) -> (0xbbaa)
     // Indexed Absolute
-    AbsoluteX(u16),     // $(0xaaaa), X -> $(0xaaaa + X)
-    AbsoluteY(u16),     // $(0xaaaa), Y -> $(0xaaaa + Y)
-    Indirect(u16),      // $(0xbbcc) -> &(0xccbb) CAT &(0xccbb + 1)
-    Implied(),
+    AbsoluteX,     // $(0xaaaa), X -> $(0xaaaa + X)
+    AbsoluteY,     // $(0xaaaa), Y -> $(0xaaaa + Y)
+    Indirect,      // $(0xbbcc) -> &(0xccbb) CAT &(0xccbb + 1)
+    Implied,
     // Some instructions operate directly on the contents of the accumulator. The only instructions
     // to use this addressing mode are the shift instructions, ASL (Arithmetic Shift Left), LSR
     // (Logical Shift Right), ROL (Rotate Left) and ROR (Rotate Right).          
-    Accumulator(),
-    Immediate(u8),      // AND #0x12
-    Relative(i8),       // Conditionally move the Program Counter (forward (+) or backward (-))
-    PreIndexed(u8),     // &(PC)
-    PostIndexed(),
+    Accumulator,
+    Immediate,      // AND #0x12
+    Relative,       // Conditionally move the Program Counter (forward (+) or backward (-))
+    PreIndexed,     // &(PC)
+    PostIndexed,
 }
 
-// fn fetch(cpu: Cpu) -> u16 {
+enum Opcode {
+    /// Implied Operations
+    Nop, // No-Operation
+    SetCarry,
+    SetDecimal,
+    SetInterruptDisable,
+    ClearCarry,
+    ClearDecimal,
+    ClearInterruptDisable,
+    ClearOverflow,
+    DecrementX,
+    DecrementY,
+    PushA,
+    PullA,
+    PullProcessorStatus,
+    ReturnFromInterrupt,
+    ReturnFromSubroutine,
+}
 
-// }
+
+fn fetch(cpu: &mut Cpu) -> u16 {
+    cpu.pc += 1
+    cpu.memory[cpu.pc as usize]
+}
 
 fn decode(mem: &[u8], pc: usize) -> Result<((Opcode, AddrMode), usize), &'static str> {
     let op = mem[pc];
     match op {
-        0x69 => {
-            let imm = mem[pc + 1];
-            Ok(((Opcode::AddCarry(imm), AddrMode::Immediate(imm)), pc + 2))
+        0xEA => {
+            Ok(((Opcode::Nop, AddrMode::Implied), 1))
         }
+        // 0x69 => {
+        //     let imm = mem[pc + 1];
+        //     Ok(((Opcode::AddCarry(imm), AddrMode::Immediate(imm)), pc + 2))
+        // },
         _ => Err("invalid opcode"),
     }
 }
 
+fn execute(cpu: &mut Cpu, opcode: Opcode, addr_mode: AddrMode) -> Option<(u16)> {
+    // if an instruction needs an operand, read it here based on addr_mode
+    let maybe_operand: Option<u8> = match addr_mode {
+        AddrMode::Implied => None,
+        AddrMode::Immediate => {
+            let v = cpu.memory[cpu.pc.wrapping_add(1) as usize];
+            Some(v)
+        }
+        AddrMode::ZeroPage => {
+            let addr = cpu.memory[cpu.pc.wrapping_add(1) as usize] as usize;
+            Some(cpu.memory[addr])
+        }
+        AddrMode::Absolute => {
+            let lo = cpu.memory[cpu.pc.wrapping_add(1) as usize] as u16;
+            let hi = cpu.memory[cpu.pc.wrapping_add(2) as usize] as u16;
+            let addr = (hi << 8) | lo;
+            Some(cpu.memory[addr as usize])
+        }
+        // handle other modes...
+        _ => panic!("Invalid Address Mode in cpu.rs:execute()"),
+    };
 
-enum Opcode {
-    AddCarry(u8) //
+    match opcode {
+        // Implied Opcodes
+        Opcode::Nop => {
+            cpu.pc += 1;
+            None
+        }
+        Opcode::SetCarry => {
+            cpu.p |= 0x01;
+            cpu.pc += 1;
+            None
+        }
+        Opcode::ClearCarry => {
+            cpu.p &= 0xFE;
+            cpu.pc += 1;
+            None
+        }
+        Opcode::SetDecimal => {
+            cpu.p |= 0x08;
+            cpu.pc += 1;
+            None
+        }
+        Opcode::ClearDecimal => {
+            cpu.p &= 0xF7;
+            cpu.pc += 1;
+            None
+        }
+        Opcode::SetInterruptDisable => {
+            cpu.p |= 0x04;
+            cpu.pc += 1;
+            None
+        }
+        Opcode::ClearInterruptDisable => {
+            cpu.p &= 0xFB;
+            cpu.pc += 1;
+            None
+        }
+        Opcode::ClearOverflow => {
+            cpu.p &= 0xBF;
+            cpu.pc += 1;
+            None
+        }
+        Opcode::DecrementX => {
+            // TODO: Verify this code
+            cpu.x = cpu.x.wrapping_sub(1);
+            if cpu.x == 0 {
+                cpu.p |= 0x02;
+            } else {
+                cpu.p &= !0x02;
+            }
+
+            if cpu.x == 0xFF {
+                cpu.p |= 0x08
+            } else {
+                cpu.x &= !0x80
+            }
+
+            None
+        }
+        _ => panic!("Invalid Opcode in cpu.rs:execute()")
+    }
 }
+
+
+
 
 // let (op, mode) = decode(&mut cpu);
 // match op {
