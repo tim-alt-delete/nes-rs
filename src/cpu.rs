@@ -8,10 +8,9 @@ use std::{
 /// least significant byte first, for example the address $1234 would be stored in memory as
 /// $34 at memory location x and $12 at memory location (x + 1).
 pub struct Cpu {
-    /// # Registers
-    /// Accumulator
+    /// Accumulator register. Used in arithmetic operations.
     a: u8,
-    /// 7-bit Process Status
+    /// 7-bit Process Status Register.
     /// * n = Negative
     /// * v = Overflow
     /// * b = Break
@@ -45,18 +44,20 @@ pub struct Cpu {
     /// Program Counter
     pc: u16,
     /// Stack Pointer
+    /// $0100 - $01FF (with wrapping)
+    /// Stack starts at $01FF and is decremented down.
     s: u8,
-    /// Index X
-    /// X can get/set the stack pointer
+    /// Index X register.
+    /// X can get/set the stack pointer.
     x: u8,
-    /// Index y
+    /// Index Y. Y **does not** set the stack pointer.
     y: u8,
 
     /// CPU Memory Map
     /// * Zero Page $0000 - $00FF
     /// * Stack     $0100 - $01FF (with wrapping)
     /// * RAM       $0200 - $07FF (2 KiB)
-    memory: [u8; Kilobytes!(64)],
+    mem: [u8; Kilobytes!(64)],
 }
 
 // Init: SP = 0xFF
@@ -70,15 +71,16 @@ pub struct Cpu {
 
 
 impl Cpu {
+    /// Constructor
     pub fn new() -> Self {
         Cpu {
             a: 0,
             p: 0,
-            pc: 0,
-            s: 0xFF,
+            pc: 0x200, // begin execution at RAM
+            s: 0xFF, // start at top of stack
             x: 0,
             y: 0,
-            memory: [0; Kilobytes!(64)],
+            mem: [0; Kilobytes!(64)],
         }
     }
 
@@ -98,10 +100,9 @@ impl Cpu {
     }
 
     fn _load_rom_from_path(&mut self, path: &str) {
-        let mut file = File::open(path).expect("Error when open ROM");
-        file.read(&mut self.memory[0x0200..0x07FF])
-            .expect("Error when read");
-        self.pc = 0x200;
+        let mut file = File::open(path).expect("Error when opening ROM");
+        file.read(&mut self.mem[0x0200..0x07FF])
+            .expect("Error when reading ROM");
     }
 }
 
@@ -146,27 +147,84 @@ enum Opcode {
     ClearDecimal,
     ClearInterruptDisable,
     ClearOverflow,
+    IncrementX,
+    IncrementY,
     DecrementX,
     DecrementY,
     PushA,
     PullA,
+    PushProcessorStatus,
     PullProcessorStatus,
     ReturnFromInterrupt,
     ReturnFromSubroutine,
+    TAX,
+    TAY,
+    TSX,
+    TXA,
+    TXS,
+    TYA,
 }
 
 
-fn fetch(cpu: &mut Cpu) -> u16 {
-    cpu.pc += 1
-    cpu.memory[cpu.pc as usize]
+fn fetch(cpu: &mut Cpu) -> u8 {
+    cpu.pc = cpu.pc.wrapping_add(1);
+    cpu.mem[cpu.pc as usize]
 }
 
-fn decode(mem: &[u8], pc: usize) -> Result<((Opcode, AddrMode), usize), &'static str> {
+fn decode(mem: &[u8], pc: usize) -> Result<(Opcode, AddrMode), &'static str> {
     let op = mem[pc];
     match op {
         0xEA => {
-            Ok(((Opcode::Nop, AddrMode::Implied), 1))
+            Ok((Opcode::Nop, AddrMode::Implied))
         }
+        0x38 => {
+            Ok((Opcode::SetCarry, AddrMode::Implied))
+        }
+        0x18 => {
+            Ok((Opcode::ClearCarry, AddrMode::Implied))
+        }
+        0xF8 => {
+            Ok((Opcode::SetDecimal, AddrMode::Implied))
+        }
+        0xD8 => {
+            Ok((Opcode::ClearDecimal, AddrMode::Implied))
+        }
+        0xB8 => {
+            Ok((Opcode::ClearOverflow, AddrMode::Implied))
+        }
+        0x78 => {
+            Ok((Opcode::SetInterruptDisable, AddrMode::Implied))
+        }
+        0x58 => {
+            Ok((Opcode::ClearInterruptDisable, AddrMode::Implied))
+        }
+        0x48 => {
+            Ok((Opcode::PushA, AddrMode::Implied))
+        }
+        0x08 => {
+            Ok((Opcode::PushProcessorStatus, AddrMode::Implied))
+        }
+        0x68 => {
+            Ok((Opcode::PullA, AddrMode::Implied))
+        }
+        0x28 => {
+            Ok((Opcode::PullProcessorStatus, AddrMode::Implied))
+        }
+        0xE8 => {
+            Ok((Opcode::IncrementX, AddrMode::Implied))
+        }
+        0xCA => {
+            Ok((Opcode::DecrementX, AddrMode::Implied))
+        }
+        0xC8 => {
+            Ok((Opcode::IncrementY, AddrMode::Implied))
+        }
+        0x88 => {
+            Ok((Opcode::DecrementY, AddrMode::Implied))
+        }
+
+
+
         // 0x69 => {
         //     let imm = mem[pc + 1];
         //     Ok(((Opcode::AddCarry(imm), AddrMode::Immediate(imm)), pc + 2))
@@ -179,79 +237,175 @@ fn execute(cpu: &mut Cpu, opcode: Opcode, addr_mode: AddrMode) -> Option<(u16)> 
     // if an instruction needs an operand, read it here based on addr_mode
     let maybe_operand: Option<u8> = match addr_mode {
         AddrMode::Implied => None,
+        AddrMode::Accumulator => None,
         AddrMode::Immediate => {
-            let v = cpu.memory[cpu.pc.wrapping_add(1) as usize];
+            // Peek next memory address for operand
+            let v = cpu.mem[cpu.pc.wrapping_add(1) as usize];
             Some(v)
         }
         AddrMode::ZeroPage => {
-            let addr = cpu.memory[cpu.pc.wrapping_add(1) as usize] as usize;
-            Some(cpu.memory[addr])
+            let addr = cpu.mem[cpu.pc.wrapping_add(1) as usize] as usize;
+            Some(cpu.mem[addr])
         }
         AddrMode::Absolute => {
-            let lo = cpu.memory[cpu.pc.wrapping_add(1) as usize] as u16;
-            let hi = cpu.memory[cpu.pc.wrapping_add(2) as usize] as u16;
+            let lo = cpu.mem[cpu.pc.wrapping_add(1) as usize] as u16;
+            let hi = cpu.mem[cpu.pc.wrapping_add(2) as usize] as u16;
             let addr = (hi << 8) | lo;
-            Some(cpu.memory[addr as usize])
+            Some(cpu.mem[addr as usize])
         }
-        // handle other modes...
         _ => panic!("Invalid Address Mode in cpu.rs:execute()"),
     };
 
     match opcode {
         // Implied Opcodes
+        // set: p |= 0xNM
+        // clear: p &= !0xNM
         Opcode::Nop => {
-            cpu.pc += 1;
+            cpu.pc = cpu.pc.wrapping_add(1);
             None
         }
         Opcode::SetCarry => {
             cpu.p |= 0x01;
-            cpu.pc += 1;
+            cpu.pc = cpu.pc.wrapping_add(1);
             None
         }
         Opcode::ClearCarry => {
-            cpu.p &= 0xFE;
-            cpu.pc += 1;
+            cpu.p &= !0x01;
+            cpu.pc = cpu.pc.wrapping_add(1);
             None
         }
         Opcode::SetDecimal => {
             cpu.p |= 0x08;
-            cpu.pc += 1;
+            cpu.pc = cpu.pc.wrapping_add(1);
             None
         }
         Opcode::ClearDecimal => {
-            cpu.p &= 0xF7;
-            cpu.pc += 1;
+            cpu.p &= !0x08;
+            cpu.pc = cpu.pc.wrapping_add(1);
             None
         }
         Opcode::SetInterruptDisable => {
             cpu.p |= 0x04;
-            cpu.pc += 1;
+            cpu.pc = cpu.pc.wrapping_add(1);
             None
         }
         Opcode::ClearInterruptDisable => {
-            cpu.p &= 0xFB;
-            cpu.pc += 1;
+            cpu.p &= !0x04;
+            cpu.pc = cpu.pc.wrapping_add(1);
             None
         }
         Opcode::ClearOverflow => {
-            cpu.p &= 0xBF;
-            cpu.pc += 1;
+            cpu.p &= !0x40;
+            cpu.pc = cpu.pc.wrapping_add(1);
             None
         }
         Opcode::DecrementX => {
-            // TODO: Verify this code
             cpu.x = cpu.x.wrapping_sub(1);
+            // Result is Zero
             if cpu.x == 0 {
                 cpu.p |= 0x02;
             } else {
                 cpu.p &= !0x02;
             }
-
-            if cpu.x == 0xFF {
-                cpu.p |= 0x08
+            // Result is Negative
+            if cpu.x & 0x80 != 0 {
+                cpu.p |= 0x80
             } else {
-                cpu.x &= !0x80
+                cpu.p &= !0x80
             }
+
+            cpu.pc = cpu.pc.wrapping_add(1);
+            None
+        }
+        Opcode::DecrementY => {
+            cpu.y = cpu.y.wrapping_sub(1);
+            // Result is Zero
+            if cpu.y == 0 {
+                cpu.p |= 0x02;
+            } else {
+                cpu.p &= !0x02;
+            }
+            // Result is Negative
+            if cpu.y & 0x80 != 0 {
+                cpu.p |= 0x80
+            } else {
+                cpu.p &= !0x80
+            }
+
+            cpu.pc = cpu.pc.wrapping_add(1);
+            None
+        }
+        Opcode::IncrementX => {
+            cpu.x = cpu.x.wrapping_add(1);
+
+            if cpu.x == 0 {
+                cpu.p |= 0x02;
+            } else {
+                cpu.p &= !0x02;
+            }
+            // Result is Negative
+            if cpu.x & 0x80 != 0 {
+                cpu.p |= 0x80
+            } else {
+                cpu.p &= !0x80
+            }
+
+            cpu.pc = cpu.pc.wrapping_add(1);
+            None
+        }
+        Opcode::IncrementY => {
+            cpu.x = cpu.y.wrapping_add(1);
+            // Result is Zero
+            if cpu.y == 0 {
+                cpu.p |= 0x02;
+            } else {
+                cpu.p &= !0x02;
+            }
+            // Result is Negative
+            if cpu.y & 0x80 != 0 {
+                cpu.p |= 0x80
+            } else {
+                cpu.p &= !0x80
+            }
+            
+            cpu.pc = cpu.pc.wrapping_add(1);
+            None
+        }
+        Opcode::PushA => {
+            cpu.mem[(0x0100 + cpu.s as u16) as usize] = cpu.a;
+            cpu.s = cpu.s.wrapping_sub(1);
+            None
+        }
+        Opcode::PullA => {
+            cpu.s = cpu.s.wrapping_add(1);
+            cpu.a = cpu.mem[(0x0100 + cpu.s as u16) as usize];
+
+            // Result is Zero
+            if cpu.a == 0 {
+                cpu.p |= 0x02;
+            } else {
+                cpu.p &= !0x02;
+            }
+            // Result is Negative
+            if cpu.a & 0x80 != 0 {
+                cpu.p |= 0x80
+            } else {
+                cpu.p &= !0x80
+            }
+
+            None
+        }
+        Opcode::PushProcessorStatus => {
+            cpu.mem[(0x0100 + cpu.s as u16) as usize] = cpu.s | 0x30;
+            cpu.s = cpu.s.wrapping_sub(1);
+            None
+        }
+        Opcode::PullProcessorStatus => {
+            // Note that the effect of changing I is delayed one instruction 
+            // because the flag is changed after IRQ is polled, delaying the 
+            // effect until IRQ is polled in the next instruction like with CLI and SEI. 
+            cpu.s = cpu.s.wrapping_add(1);
+            cpu.p = cpu.mem[(0x0100 + cpu.s as u16) as usize];
 
             None
         }
