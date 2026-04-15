@@ -8,7 +8,7 @@ use std::{
 /// least significant byte first, for example the address $1234 would be stored in memory as
 /// $34 at memory location x and $12 at memory location (x + 1).
 pub struct Cpu {
-    /// Accumulator register. Used in arithmetic operations.
+    /// Accumulator register is used in arithmetic operations.
     a: u8,
     /// 7-bit Process Status Register.
     /// * n = Negative
@@ -50,25 +50,20 @@ pub struct Cpu {
     /// Index X register.
     /// X can get/set the stack pointer.
     x: u8,
-    /// Index Y. Y **does not** set the stack pointer.
+    /// Index Y. Y **does not** get/set the stack pointer.
     y: u8,
 
     /// CPU Memory Map
     /// * Zero Page $0000 - $00FF
     /// * Stack     $0100 - $01FF (with wrapping)
     /// * RAM       $0200 - $07FF (2 KiB)
+    /// $0000-$07FF are mirrored three times at $0800-$1FFF. This means that, for example, any
+    /// data written to $0000 will also be written to $0800, $1000 and $1800.
     mem: [u8; Kilobytes!(64)],
 }
 
-// Init: SP = 0xFF
-// push(value): addr = 0x0100u16 | (SP as u16); mem[addr] = value; SP = SP.wrapping_sub(1);
-// pop() -> value:  SP = SP.wrapping_add(1); addr = 0x0100u16 | (SP as u16); value = mem[addr];
-
 // Interrupts
 // The NES has three different types of interrupt, NMI, IRQ and reset.
-
-
-
 
 impl Cpu {
     /// Constructor
@@ -103,6 +98,18 @@ impl Cpu {
         let mut file = File::open(path).expect("Error when opening ROM");
         file.read(&mut self.mem[0x0200..0x07FF])
             .expect("Error when reading ROM");
+    }
+
+    fn fetch_byte(&mut self) -> u8 {
+        let b = self.bus.read(self.pc);
+        self.pc = self.pc.wrapping_add(1);
+        b
+    }
+
+    fn fetch_word(&mut self) -> u16 {
+        let lo = self.fetch_byte() as u16;
+        let hi = self.fetch_byte() as u16;
+        (hi << 8) | lo
     }
 }
 
@@ -157,12 +164,17 @@ enum Opcode {
     PullProcessorStatus,
     ReturnFromInterrupt,
     ReturnFromSubroutine,
-    TAX,
-    TAY,
-    TSX,
-    TXA,
-    TXS,
-    TYA,
+    Break,
+    TAX, // Transfer A to X
+    TAY, // Transfer A to Y
+    TXA, // Transfer X to A
+    TYA, // Transfer Y to A
+    TSX, // Transfer Stack Pointer to X
+    TXS, // Transfer X to Stack Pointer
+
+    // Other Opcodes
+    BitTest,
+    And,
 }
 
 
@@ -222,6 +234,49 @@ fn decode(mem: &[u8], pc: usize) -> Result<(Opcode, AddrMode), &'static str> {
         0x88 => {
             Ok((Opcode::DecrementY, AddrMode::Implied))
         }
+        0x00 => {
+            // BRK is often considered a 2-byte instruction with an unused immediate. 
+            Ok((Opcode::Break, AddrMode::Implied))
+        }
+        0xAA => {
+            Ok((Opcode::TAX, AddrMode::Implied))
+        }
+        0xA8 => {
+            Ok((Opcode::TAY, AddrMode::Implied))
+        }
+        0x8A => {
+            Ok((Opcode::TXA, AddrMode::Implied))
+        }
+        0x98 => {
+            Ok((Opcode::TYA, AddrMode::Implied))
+        }
+        0xBA => {
+            Ok((Opcode::TSX, AddrMode::Implied))
+        }
+        0x9A => {
+            Ok((Opcode::TXS, AddrMode::Implied))
+        }
+        0x24 => {
+            Ok((Opcode::BitTest, AddrMode::ZeroPage))
+        }
+        0x2C => {
+            Ok((Opcode::BitTest, AddrMode::Absolute))
+        }
+        // 0x29 => {
+        //     Ok((Opcode::And, AddrMode::Immediate))
+        // }
+        // 0x29 => {
+        //     Ok((Opcode::And, AddrMode::Immediate))
+        // }
+        // 0x29 => {
+        //     Ok((Opcode::And, AddrMode::Immediate))
+        // }
+        // 0x29 => {
+        //     Ok((Opcode::And, AddrMode::Immediate))
+        // }
+        // 0x29 => {
+        //     Ok((Opcode::And, AddrMode::Immediate))
+        // }
 
 
 
@@ -374,6 +429,7 @@ fn execute(cpu: &mut Cpu, opcode: Opcode, addr_mode: AddrMode) -> Option<(u16)> 
         Opcode::PushA => {
             cpu.mem[(0x0100 + cpu.s as u16) as usize] = cpu.a;
             cpu.s = cpu.s.wrapping_sub(1);
+            cpu.pc = cpu.pc.wrapping_add(1);
             None
         }
         Opcode::PullA => {
@@ -393,11 +449,13 @@ fn execute(cpu: &mut Cpu, opcode: Opcode, addr_mode: AddrMode) -> Option<(u16)> 
                 cpu.p &= !0x80
             }
 
+            cpu.pc = cpu.pc.wrapping_add(1);
             None
         }
         Opcode::PushProcessorStatus => {
             cpu.mem[(0x0100 + cpu.s as u16) as usize] = cpu.s | 0x30;
             cpu.s = cpu.s.wrapping_sub(1);
+            cpu.pc = cpu.pc.wrapping_add(1);
             None
         }
         Opcode::PullProcessorStatus => {
@@ -406,8 +464,127 @@ fn execute(cpu: &mut Cpu, opcode: Opcode, addr_mode: AddrMode) -> Option<(u16)> 
             // effect until IRQ is polled in the next instruction like with CLI and SEI. 
             cpu.s = cpu.s.wrapping_add(1);
             cpu.p = cpu.mem[(0x0100 + cpu.s as u16) as usize];
-
+            
             None
+        }
+        Opcode::Break => {
+            todo!();
+            // BRK is often considered a 2-byte instruction with an unused immediate. 
+            //cpu.pc = cpu.pc.wrapping_add(2);
+            /*
+            push PC + 2 high byte to stack
+            push PC + 2 low byte to stack
+            push NV11DIZC flags to stack
+            PC = ($FFFE)
+            */
+            //None
+        }
+        Opcode::TAX => {
+            cpu.x = cpu.a;
+            // Result is Zero
+            if cpu.a == 0 {
+                cpu.p |= 0x02;
+            } else {
+                cpu.p &= !0x02;
+            }
+            // Result is Negative
+            if cpu.a & 0x80 != 0 {
+                cpu.p |= 0x80
+            } else {
+                cpu.p &= !0x80
+            }
+
+            cpu.pc = cpu.pc.wrapping_add(1);
+            None
+        }
+        Opcode::TAY => {
+            cpu.y = cpu.a;
+            // Result is Zero
+            if cpu.a == 0 {
+                cpu.p |= 0x02;
+            } else {
+                cpu.p &= !0x02;
+            }
+            // Result is Negative
+            if cpu.a & 0x80 != 0 {
+                cpu.p |= 0x80
+            } else {
+                cpu.p &= !0x80
+            }
+
+            cpu.pc = cpu.pc.wrapping_add(1);
+            None
+        }
+        Opcode::TXA => {
+            cpu.a = cpu.x;
+            // Result is Zero
+            if cpu.a == 0 {
+                cpu.p |= 0x02;
+            } else {
+                cpu.p &= !0x02;
+            }
+            // Result is Negative
+            if cpu.a & 0x80 != 0 {
+                cpu.p |= 0x80
+            } else {
+                cpu.p &= !0x80
+            }
+
+            cpu.pc = cpu.pc.wrapping_add(1);
+            None
+        }
+        Opcode::TYA => {
+            cpu.a = cpu.y;
+            // Result is Zero
+            if cpu.a == 0 {
+                cpu.p |= 0x02;
+            } else {
+                cpu.p &= !0x02;
+            }
+            // Result is Negative
+            if cpu.a & 0x80 != 0 {
+                cpu.p |= 0x80
+            } else {
+                cpu.p &= !0x80
+            }
+
+            cpu.pc = cpu.pc.wrapping_add(1);
+            None
+        }
+        Opcode::TSX => {
+            cpu.x = cpu.s;
+            // Result is Zero
+            if cpu.x == 0 {
+                cpu.p |= 0x2;
+            } else {
+                cpu.p &= !0x02;
+            }
+            // Result is Negative
+            if cpu.x & 0x80 != 0 {
+                cpu.p |= 0x80
+            } else {
+                cpu.p &= !0x80
+            }
+
+            cpu.pc = cpu.pc.wrapping_add(1);
+            None
+        }
+        Opcode::TXS => {
+            cpu.s = cpu.x;
+            cpu.pc = cpu.pc.wrapping_add(1);
+            None
+        }
+        Opcode::BitTest => {
+            // BIT modifies flags, but does not change memory or registers.
+            let addr = maybe_operand.expect("Expected Some(AddrMode). Got None.");
+            if cpu.a & cpu.mem[addr as usize] == 0{
+                cpu.p |= 0x01;
+            }
+            cpu.p |= (cpu.mem[addr as usize] & 0xC0);
+            None
+        }
+        Opcode::And => {
+
         }
         _ => panic!("Invalid Opcode in cpu.rs:execute()")
     }
